@@ -37,6 +37,7 @@
 
 const {cp, rm, mkdir} = require('fs/promises');
 const {stat, readFile, writeFile} = require('fs/promises');
+const {createReadStream: createFsReadStream} = require('fs');
 const path = require('path');
 const utils = require('../utils');
 const {pipeline} = require('node:stream/promises');
@@ -60,11 +61,20 @@ async function getObject(storageCfg, strPath) {
   return await readFile(fsPath);
 }
 
-async function createReadStream(storageCfg, strPath) {
+async function createReadStream(storageCfg, strPath, opt_options) {
   const fsPath = getFilePath(storageCfg, strPath);
   const stats = await stat(fsPath);
-  const contentLength = stats.size;
-  const readStream = await utils.promiseCreateReadStream(fsPath);
+  const start = opt_options && Number.isInteger(opt_options.start) ? opt_options.start : undefined;
+  const end = opt_options && Number.isInteger(opt_options.end) ? opt_options.end : undefined;
+  const contentLength = start !== undefined || end !== undefined ? (end === undefined ? stats.size - start : end - (start || 0) + 1) : stats.size;
+  const streamOptions = {};
+  if (start !== undefined) {
+    streamOptions.start = start;
+  }
+  if (end !== undefined) {
+    streamOptions.end = end;
+  }
+  const readStream = createFsReadStream(fsPath, streamOptions);
   return {
     contentLength,
     readStream

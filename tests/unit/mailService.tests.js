@@ -1,7 +1,35 @@
-const {describe, test, expect, afterAll} = require('@jest/globals');
-const nodemailer = require('../../Common/node_modules/nodemailer');
+const {describe, test, expect, afterAll, jest: jestGlobals} = require('@jest/globals');
 
 const operationContext = require('../../Common/sources/operationContext');
+
+let accountIndex = 0;
+const createdTransports = [];
+
+jestGlobals.mock('nodemailer', () => ({
+  createTestAccount: jestGlobals.fn(async () => {
+    accountIndex += 1;
+    return {
+      user: `user-${accountIndex}@ethereal.test`,
+      pass: `pass-${accountIndex}`
+    };
+  }),
+  createTransport: jestGlobals.fn((transport, messageCommonParameters) => {
+    const mockTransporter = {
+      close: jestGlobals.fn(),
+      sendMail: jestGlobals.fn(async mail => ({
+        envelope: {
+          from: messageCommonParameters.from,
+          to: Array.isArray(mail.to) ? mail.to : [mail.to]
+        },
+        messageId: `mock-${transport.auth.user}`
+      }))
+    };
+    createdTransports.push(mockTransporter);
+    return mockTransporter;
+  })
+}), {virtual: true});
+
+const nodemailer = require('nodemailer');
 const mailService = require('../../Common/sources/mailService');
 
 const ctx = new operationContext.Context();
@@ -43,6 +71,7 @@ describe('Mail service', () => {
 
         const accountToBeDeleted = auth[1];
         mailService.deleteTransporter(ctx, host, accountToBeDeleted.user);
+        expect(createdTransports[1].close).toHaveBeenCalledTimes(1);
 
         const errorPromise = mailService.send(host, accountToBeDeleted.user, {
           to: 'no.recipient@server.com',

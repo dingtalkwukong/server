@@ -57,6 +57,38 @@ const cfgErrorFiles = config.get('FileConverter.converter.errorfiles');
 
 const router = express.Router();
 
+function parseSingleRange(rangeHeader, totalLength) {
+  if (!rangeHeader) {
+    return null;
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+  if (!match || match[1] === '' && match[2] === '') {
+    return {invalid: true};
+  }
+
+  let start;
+  let end;
+  if (match[1] === '') {
+    const suffixLength = parseInt(match[2], 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+      return {invalid: true};
+    }
+    start = Math.max(totalLength - suffixLength, 0);
+    end = totalLength - 1;
+  } else {
+    start = parseInt(match[1], 10);
+    end = match[2] === '' ? totalLength - 1 : parseInt(match[2], 10);
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || start >= totalLength) {
+    return {invalid: true};
+  }
+
+  end = Math.min(end, totalLength - 1);
+  return {start, end, contentLength: end - start + 1};
+}
+
 function initCacheRouter(cfgStorage, routs, configKey) {
   const {storageFolderName} = cfgStorage;
 
@@ -143,10 +175,24 @@ function createCacheMiddleware(prefix, cfgStorage, rout, configKey) {
         if (tenantManager.isMultitenantMode(ctx) && filePath.startsWith(ctx.tenant + '/')) {
           filePath = filePath.substring(ctx.tenant.length + 1);
         }
-        const result = await storage.createReadStream(ctx, filePath, rout);
+        const head = await storage.headObject(ctx, filePath, rout);
+        const totalLength = head.ContentLength;
+        const range = parseSingleRange(req.get('Range'), totalLength);
+        if (range && range.invalid) {
+          res.status(416);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Range', `bytes */${totalLength}`);
+          res.end();
+          return;
+        }
 
+        const result = await storage.createReadStream(ctx, filePath, rout, range || undefined);
+
+        range && res.status(206);
         res.setHeader('Content-Type', mime.getType(filename));
-        res.setHeader('Content-Length', result.contentLength);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Length', range ? range.contentLength : result.contentLength);
+        range && res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalLength}`);
         res.setHeader('Content-Disposition', utils.getContentDisposition(filename));
         await pipeline(result.readStream, res);
       } else {
@@ -182,5 +228,9 @@ if (storage.needServeStatic(cfgForgottenFiles) || tenantManager.isMultitenantMod
     initCacheRouter(cfgPersistentStorage, persistentRouts, 'persistentStorage');
   }
 }
+
+router._private = {
+  parseSingleRange
+};
 
 module.exports = router;

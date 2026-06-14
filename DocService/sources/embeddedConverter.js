@@ -49,7 +49,7 @@ const operationContext = require('../../Common/sources/operationContext');
 const InprocTaskQueue = require('../../Common/sources/taskqueueMemory');
 
 let startPromise = null;
-let runnerQueue = null;
+let runnerQueues = [];
 
 /**
  * Read FileConverter.converter.maxprocesscount safely.
@@ -69,24 +69,22 @@ async function _doStart() {
   // Lazy-require: keeps FileConverter out of the module graph in Enterprise deployments.
   const converter = require('../../FileConverter/sources/converter');
 
-  const maxProcessCount = readMaxProcessCount();
-  if (maxProcessCount > 1) {
-    operationContext.global.logger.warn(
-      'embedded converter: FileConverter.converter.maxprocesscount=%d is ignored; using a single in-process subscriber',
-      maxProcessCount
-    );
-  }
+  const maxProcessCount = Math.max(1, readMaxProcessCount());
 
   // The queue handle on the converter side must:
   //   - publish responses (isAddResponse=true)
   //   - receive tasks (isAddTaskReceive=true)
   //   - publish tasks for retries/redelivery simulation (isAddTask=true)
-  const queue = new InprocTaskQueue(converter.simulateErrorResponse);
-  converter.createRunner(queue);
-  await queue.initPromise(true, true, true, false, false, false);
+  const queues = [];
+  for (let i = 0; i < maxProcessCount; ++i) {
+    const queue = new InprocTaskQueue(converter.simulateErrorResponse);
+    converter.createRunner(queue);
+    queues.push(queue);
+  }
+  await Promise.all(queues.map(queue => queue.initPromise(true, true, true, false, false, false)));
 
-  runnerQueue = queue;
-  operationContext.global.logger.warn('embedded converter started');
+  runnerQueues = queues;
+  operationContext.global.logger.warn('embedded converter started with %d runner(s)', runnerQueues.length);
 }
 
 /**
@@ -110,21 +108,23 @@ function start() {
  */
 async function stop() {
   startPromise = null;
-  if (!runnerQueue) return;
-  try {
-    await runnerQueue.close();
-  } catch (err) {
-    operationContext.global.logger.warn('embedded converter close error: %s', err && err.stack);
-  } finally {
-    runnerQueue = null;
-  }
+  if (!runnerQueues.length) return;
+  const queues = runnerQueues;
+  runnerQueues = [];
+  await Promise.all(queues.map(async queue => {
+    try {
+      await queue.close();
+    } catch (err) {
+      operationContext.global.logger.warn('embedded converter close error: %s', err && err.stack);
+    }
+  }));
 }
 
 /**
  * @returns {boolean}
  */
 function isStarted() {
-  return runnerQueue !== null;
+  return runnerQueues.length > 0;
 }
 
 module.exports = {start, stop, isStarted};

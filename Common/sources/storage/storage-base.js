@@ -58,6 +58,7 @@ let shardKeyCached;
 let wopiSrcCached;
 
 const HEALTH_CHECK_KEY_MAX = 10000;
+const SIGNED_URL_CONCURRENCY = 64;
 
 function getStoragePath(ctx, strPath, opt_specialDir) {
   opt_specialDir = opt_specialDir || cfgCacheStorage.cacheFolderName;
@@ -96,10 +97,10 @@ async function getObject(ctx, strPath, opt_specialDir) {
   const storage = getStorage(storageCfg);
   return await storage.getObject(storageCfg, getStoragePath(ctx, strPath, opt_specialDir));
 }
-async function createReadStream(ctx, strPath, opt_specialDir) {
+async function createReadStream(ctx, strPath, opt_specialDir, opt_options) {
   const storageCfg = getStorageCfg(ctx, opt_specialDir);
   const storage = getStorage(storageCfg);
-  return await storage.createReadStream(storageCfg, getStoragePath(ctx, strPath, opt_specialDir));
+  return await storage.createReadStream(storageCfg, getStoragePath(ctx, strPath, opt_specialDir), opt_options);
 }
 async function putObject(ctx, strPath, buffer, contentLength, opt_specialDir) {
   const storageCfg = getStorageCfg(ctx, opt_specialDir);
@@ -217,17 +218,18 @@ async function getSignedUrl(ctx, baseUrl, strPath, urlType, optFilename, opt_cre
 async function getSignedUrls(ctx, baseUrl, strPath, urlType, opt_creationDate, opt_specialDir) {
   const list = await listObjects(ctx, strPath, opt_specialDir);
   const outputMap = {};
-  for (let i = 0; i < list.length; ++i) {
-    outputMap[getRelativePath(strPath, list[i])] = await getSignedUrl(ctx, baseUrl, list[i], urlType, undefined, opt_creationDate, opt_specialDir);
+  const urls = await mapLimit(list, SIGNED_URL_CONCURRENCY, curValue => {
+    return getSignedUrl(ctx, baseUrl, curValue, urlType, undefined, opt_creationDate, opt_specialDir);
+  });
+  for (let i = 0; i < list.length && i < urls.length; ++i) {
+    outputMap[getRelativePath(strPath, list[i])] = urls[i];
   }
   return outputMap;
 }
 async function getSignedUrlsArrayByArray(ctx, baseUrl, list, urlType, opt_specialDir) {
-  return await Promise.all(
-    list.map(curValue => {
-      return getSignedUrl(ctx, baseUrl, curValue, urlType, undefined, undefined, opt_specialDir);
-    })
-  );
+  return await mapLimit(list, SIGNED_URL_CONCURRENCY, curValue => {
+    return getSignedUrl(ctx, baseUrl, curValue, urlType, undefined, undefined, opt_specialDir);
+  });
 }
 async function getSignedUrlsByArray(ctx, baseUrl, list, optPath, urlType, opt_specialDir) {
   const urls = await getSignedUrlsArrayByArray(ctx, baseUrl, list, urlType, opt_specialDir);
@@ -244,6 +246,24 @@ async function getSignedUrlsByArray(ctx, baseUrl, list, optPath, urlType, opt_sp
 }
 function getRelativePath(strBase, strPath) {
   return strPath.substring(strBase.length + 1);
+}
+async function mapLimit(list, limit, iterator) {
+  const result = new Array(list.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, list.length);
+  const workers = [];
+
+  for (let i = 0; i < workerCount; ++i) {
+    workers.push((async () => {
+      while (nextIndex < list.length) {
+        const index = nextIndex++;
+        result[index] = await iterator(list[index], index);
+      }
+    })());
+  }
+
+  await Promise.all(workers);
+  return result;
 }
 async function healthCheck(ctx, opt_specialDir) {
   const clusterId = cluster.isWorker ? cluster.worker.id : '';
@@ -280,6 +300,7 @@ module.exports = {
   getSignedUrlsArrayByArray,
   getSignedUrlsByArray,
   getRelativePath,
+  _mapLimitForTesting: mapLimit,
   isDifferentPersistentStorage,
   healthCheck,
   needServeStatic

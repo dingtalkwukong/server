@@ -122,10 +122,12 @@ async function getObject(storageCfg, strPath) {
   return await utils.stream2Buffer(response.readableStreamBody);
 }
 
-async function createReadStream(storageCfg, strPath) {
+async function createReadStream(storageCfg, strPath, opt_options) {
   const blobClient = getBlobClient(storageCfg, getFilePath(storageCfg, strPath));
   const options = applyCommandOptions({}, storageCfg, 'download');
-  const response = await blobClient.download(options);
+  const offset = opt_options && Number.isInteger(opt_options.start) ? opt_options.start : 0;
+  const count = opt_options && Number.isInteger(opt_options.end) ? opt_options.end - offset + 1 : undefined;
+  const response = await blobClient.download(offset, count, options);
   return {
     contentLength: response.contentLength,
     readStream: response.readableStreamBody

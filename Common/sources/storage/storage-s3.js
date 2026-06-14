@@ -174,11 +174,15 @@ async function getObject(storageCfg, strPath) {
 
   return await utils.stream2Buffer(output.Body);
 }
-async function createReadStream(storageCfg, strPath) {
+async function createReadStream(storageCfg, strPath, opt_options) {
   const input = {
     Bucket: storageCfg.bucketName,
     Key: getFilePath(storageCfg, strPath)
   };
+  if (opt_options && (Number.isInteger(opt_options.start) || Number.isInteger(opt_options.end))) {
+    const start = Number.isInteger(opt_options.start) ? opt_options.start : 0;
+    input.Range = `bytes=${start}-${Number.isInteger(opt_options.end) ? opt_options.end : ''}`;
+  }
   applyCommandOptions(input, storageCfg, 'getObject');
 
   const command = new GetObjectCommand(input);

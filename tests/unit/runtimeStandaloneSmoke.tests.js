@@ -322,6 +322,8 @@ describe('convertermaster startup', () => {
 
   function loadConvertermaster(isMemory) {
     const exitSpy = jestGlobals.spyOn(process, 'exit').mockImplementation(() => {});
+    jestGlobals.spyOn(global, 'setInterval').mockImplementation(() => ({unref: () => {}}));
+    jestGlobals.spyOn(require('fs'), 'watchFile').mockImplementation(() => {});
     const forkSpy = jestGlobals.fn();
     const warnMessages = [];
 
@@ -398,6 +400,37 @@ describe('Embedded converter (profile-derived mode)', () => {
     });
 
     await embeddedConverter.start();
+    expect(embeddedConverter.isStarted()).toBe(false);
+  });
+
+  test('memory mode starts one embedded runner per maxprocesscount', async () => {
+    const createdQueues = [];
+    const fakeConverter = {
+      simulateErrorResponse: jestGlobals.fn(),
+      createRunner: jestGlobals.fn(queue => {
+        createdQueues.push(queue);
+        return queue;
+      })
+    };
+
+    jestGlobals.isolateModules(() => {
+      jestGlobals.doMock('config', () => makeConfigMock({'FileConverter.converter.maxprocesscount': 3}));
+      jestGlobals.doMock('../../Common/sources/runtime/profile', () => ({
+        isMemoryRuntime: () => true,
+        resetCache: () => {}
+      }));
+      jestGlobals.doMock('../../FileConverter/sources/converter', () => fakeConverter);
+      embeddedConverter = require('../../DocService/sources/embeddedConverter');
+    });
+
+    await embeddedConverter.start();
+
+    expect(fakeConverter.createRunner).toHaveBeenCalledTimes(3);
+    expect(createdQueues).toHaveLength(3);
+    expect(embeddedConverter.isStarted()).toBe(true);
+
+    await embeddedConverter.stop();
+    expect(createdQueues.every(queue => queue.isClose)).toBe(true);
     expect(embeddedConverter.isStarted()).toBe(false);
   });
 });

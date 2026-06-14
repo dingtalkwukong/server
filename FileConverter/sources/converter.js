@@ -38,6 +38,8 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const url = require('url');
+const crypto = require('crypto');
+const {Transform} = require('stream');
 const co = require('co');
 const config = require('config');
 const spawnAsync = require('@expo/spawn-async');
@@ -76,6 +78,7 @@ const cfgSpawnOptions = config.util.cloneDeep(config.get('FileConverter.converte
 const cfgErrorFiles = config.get('FileConverter.converter.errorfiles');
 const cfgInputLimits = config.get('FileConverter.converter.inputLimits');
 const cfgStreamWriterBufferSize = config.get('FileConverter.converter.streamWriterBufferSize');
+const DOWNLOAD_STORAGE_CONCURRENCY = 8;
 const cfgSigningKeyStorePath =
   config.get('FileConverter.converter.signing.keyStorePath') || config.get('FileConverter.converter.signingKeyStorePath');
 const cfgSigning = config.get('FileConverter.converter.signing');
@@ -513,7 +516,7 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
   const tenDownloadAttemptMaxCount = ctx.getCfg('FileConverter.converter.downloadAttemptMaxCount', cfgDownloadAttemptMaxCount);
   const tenDownloadAttemptDelay = ctx.getCfg('FileConverter.converter.downloadAttemptDelay', cfgDownloadAttemptDelay);
   let res = constants.CONVERT_DOWNLOAD;
-  let data = null;
+  let dataSize = 0;
   let sha256 = null;
   let downloadAttemptCount = 0;
   const urlParsed = url.parse(uri);
@@ -526,9 +529,24 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
           authorization = utils.fillJwtForRequest(ctx, {url: uri}, secret, false);
         }
-        const getRes = yield utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, tenMaxDownloadBytes, authorization, isInJwtToken, opt_headers);
-        data = getRes.body;
-        sha256 = getRes.sha256;
+        const getRes = yield utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, tenMaxDownloadBytes, authorization, isInJwtToken, opt_headers, true);
+        const hash = crypto.createHash('sha256');
+        let size = 0;
+        const checksumStream = new Transform({
+          transform(chunk, encoding, callback) {
+            size += chunk.length;
+            hash.update(chunk);
+            callback(null, chunk);
+          }
+        });
+        try {
+          yield pipeline(getRes.stream, checksumStream, fs.createWriteStream(fileFrom));
+          dataSize = size;
+          sha256 = hash.digest('hex');
+        } catch (err) {
+          fs.rmSync(fileFrom, {force: true});
+          throw err;
+        }
         res = constants.NO_ERROR;
       } catch (err) {
         res = constants.CONVERT_DOWNLOAD;
@@ -545,8 +563,7 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
       }
     }
     if (constants.NO_ERROR === res) {
-      ctx.logger.debug('downloadFile complete filesize=%d sha256=%s', data.length, sha256);
-      fs.writeFileSync(fileFrom, data);
+      ctx.logger.debug('downloadFile complete filesize=%d sha256=%s', dataSize, sha256);
     }
   } else {
     ctx.logger.error('checkIpFilter error:url=%s;code:%s;', uri, filterStatus);
@@ -577,13 +594,21 @@ function* downloadFileFromStorage(ctx, strPath, dir, opt_specialDir) {
   for (let i = 0; i < dirsToCreate.length; ++i) {
     fs.mkdirSync(dirsToCreate[i]);
   }
-  //download
-  //todo Promise.all
-  for (let i = 0; i < list.length; ++i) {
-    const file = list[i];
+  async function downloadOne(file) {
     const fileRel = storage.getRelativePath(strPath, file);
-    const data = yield storage.getObject(ctx, file, opt_specialDir);
-    fs.writeFileSync(path.join(dir, fileRel), data);
+    const filePath = path.join(dir, fileRel);
+    const {readStream} = await storage.createReadStream(ctx, file, opt_specialDir);
+
+    try {
+      await pipeline(readStream, fs.createWriteStream(filePath));
+    } catch (err) {
+      fs.rmSync(filePath, {force: true});
+      throw err;
+    }
+  }
+
+  for (let i = 0; i < list.length; i += DOWNLOAD_STORAGE_CONCURRENCY) {
+    yield Promise.all(list.slice(i, i + DOWNLOAD_STORAGE_CONCURRENCY).map(downloadOne));
   }
   return list.length;
 }
@@ -1315,14 +1340,15 @@ function* ExecuteTask(ctx, task) {
   ctx.logger.info('End Task');
   return resData;
 }
-function ackTask(ctx, res, task, ack) {
+function ackTask(ctx, res, task, ack, activeQueue) {
   return co(function* () {
+    const targetQueue = activeQueue || queue;
     try {
       if (!res) {
         res = createErrorResponse(ctx, task);
       }
       if (res) {
-        yield queue.addResponse(res);
+        yield targetQueue.addResponse(res);
         ctx.logger.info('ackTask addResponse');
       }
     } catch (err) {
@@ -1333,15 +1359,15 @@ function ackTask(ctx, res, task, ack) {
     }
   });
 }
-function receiveTaskSetTimeout(ctx, task, ack, outParams) {
+function receiveTaskSetTimeout(ctx, task, ack, outParams, activeQueue) {
   //add DownloadTimeout to upload results
   const delay = task.getVisibilityTimeout() * 1000 + ms(cfgDownloadTimeout.wholeCycle);
   return setTimeout(() => {
     co(function* () {
       outParams.isAck = true;
       ctx.logger.error('receiveTask timeout %d', delay);
-      yield ackTask(ctx, null, task, ack);
-      yield queue.closeOrWait();
+      yield ackTask(ctx, null, task, ack, activeQueue);
+      yield (activeQueue || queue).closeOrWait();
       process.exit(1);
     }).catch(err => {
       ctx.logger.error('receiveTask timeout handler error %s', err.stack);
@@ -1349,7 +1375,7 @@ function receiveTaskSetTimeout(ctx, task, ack, outParams) {
     });
   }, delay);
 }
-function receiveTask(data, ack) {
+function receiveTask(data, ack, activeQueue) {
   return co(function* () {
     let res = null;
     let task = null;
@@ -1361,7 +1387,7 @@ function receiveTask(data, ack) {
       if (task) {
         ctx.initFromTaskQueueData(task);
         yield ctx.initTenantCache();
-        timeoutId = receiveTaskSetTimeout(ctx, task, ack, outParams);
+        timeoutId = receiveTaskSetTimeout(ctx, task, ack, outParams, activeQueue);
         res = yield* ExecuteTask(ctx, task);
       }
     } catch (err) {
@@ -1369,7 +1395,7 @@ function receiveTask(data, ack) {
     } finally {
       clearTimeout(timeoutId);
       if (!outParams.isAck) {
-        yield ackTask(ctx, res, task, ack);
+        yield ackTask(ctx, res, task, ack, activeQueue);
       }
     }
   });
@@ -1416,7 +1442,7 @@ function simulateErrorResponse(data) {
  */
 function createRunner(externalQueue) {
   queue = externalQueue;
-  queue.on('task', receiveTask);
+  queue.on('task', (data, ack) => receiveTask(data, ack, externalQueue));
   return queue;
 }
 
@@ -1439,3 +1465,4 @@ exports.createRunner = createRunner;
 exports.simulateErrorResponse = simulateErrorResponse;
 exports.run = run;
 exports._receiveTaskSetTimeoutForTesting = receiveTaskSetTimeout;
+exports._downloadFileFromStorageForTesting = downloadFileFromStorage;
