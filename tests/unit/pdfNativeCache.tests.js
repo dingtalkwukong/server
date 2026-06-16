@@ -88,14 +88,14 @@ describe('PDF native preview cache helpers', () => {
     }
   });
 
-  test('uses disabled built-in defaults when runtime native PDF cache config is absent', () => {
+  test('uses enabled built-in defaults when runtime native PDF cache config is absent', () => {
     const settings = pdfNativeCache.getSettings({
       getCfg() {
         return undefined;
       }
     });
 
-    expect(settings.enabled).toBe(false);
+    expect(settings.enabled).toBe(true);
     expect(settings.maxAgeMs).toBe(7200000);
     expect(settings.cacheControl).toBe('private, max-age=7200');
     expect(settings.cacheDir.endsWith('App_Data/pdf-native-cache')).toBe(true);
@@ -105,7 +105,7 @@ describe('PDF native preview cache helpers', () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oo-pdf-native-cache-'));
     const settings = pdfNativeCache.getSettings({
       getCfg() {
-        return {enabled: true, folderPath: tempDir};
+        return {folderPath: tempDir};
       }
     });
 

@@ -47,7 +47,7 @@ const utils = require('./../../Common/sources/utils');
 const DEFAULT_CACHE_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const CONFIG_KEY_NATIVE_PDF_CACHE = 'services.CoAuthoring.server.nativePdfCache';
 const DEFAULT_NATIVE_PDF_CACHE = {
-  enabled: false,
+  enabled: true,
   folderPath: 'production-linux' === process.env.NODE_ENV ?
     '/var/lib/onlyoffice/documentserver/App_Data/pdf-native-cache' :
     '../App_Data/pdf-native-cache',
