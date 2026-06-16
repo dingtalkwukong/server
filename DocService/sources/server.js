@@ -258,6 +258,8 @@ docsCoServer.install(server, app, () => {
   app.post('/downloadas/:docid', rawFileParser, canvasService.downloadAs);
   app.post('/savefile/:docid', rawFileParser, canvasService.saveFile);
   app.get('/printfile/:docid/:filename', canvasService.printFile);
+  app.post('/downloadfile-cache/register/:cacheDocId', rawFileParser, canvasService.registerPdfNativeCache);
+  app.get('/downloadfile-cache/:cacheKey.pdf', canvasService.getPdfNativeCache);
   app.get('/downloadfile/:docid', canvasService.downloadFile);
   app.post('/downloadfile/:docid', rawFileParser, canvasService.downloadFile);
   app.get('/healthcheck', utils.checkClientIp, docsCoServer.healthCheck);

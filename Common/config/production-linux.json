@@ -18,6 +18,9 @@
       "server": {
         "newFileTemplate": "/var/www/onlyoffice/documentserver/document-templates/new",
         "documentFormatsFile": "/var/www/onlyoffice/documentserver/document-formats/onlyoffice-docs-formats.json",
+        "nativePdfCache": {
+          "folderPath": "/var/lib/onlyoffice/documentserver/App_Data/pdf-native-cache"
+        },
         "static_content": {
           "/fonts": {
             "path": "/var/www/onlyoffice/documentserver/fonts",

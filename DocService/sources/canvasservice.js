@@ -47,6 +47,7 @@ const utilsDocService = require('./utilsDocService');
 const docsCoServer = require('./DocsCoServer');
 const taskResult = require('./taskresult');
 const newFileTemplateUtils = require('./newFileTemplateUtils');
+const pdfNativeCache = require('./pdfNativeCache');
 const wopiUtils = require('./wopiUtils');
 const wopiClient = require('./wopiClient');
 const utils = require('./../../Common/sources/utils');
@@ -86,6 +87,28 @@ const clientStatsD = statsDClient.getClient();
 const redisKeyShutdown = cfgRedisPrefix + constants.REDIS_KEY_SHUTDOWN;
 let hasPasswordCol = false; //stub on upgradev630.sql update failure
 exports.hasAdditionalCol = false; //stub on upgradev710.sql update failure
+
+function parseJsonBody(req) {
+  if (req.body && Buffer.isBuffer(req.body) && req.body.length > 0) {
+    return JSON.parse(req.body.toString('utf8'));
+  }
+  if (req.body && 'object' === typeof req.body) {
+    return req.body;
+  }
+  return {};
+}
+
+function getRegisterParams(authRes, req) {
+  if (authRes.params) {
+    return authRes.params;
+  }
+  return parseJsonBody(req);
+}
+
+function getSafeContextDocId(value) {
+  const docId = String(value || 'pdf-native-cache').replace(constants.DOC_ID_REPLACE_REGEX, '_');
+  return docId.substring(0, constants.DOC_ID_MAX_LENGTH) || 'pdf-native-cache';
+}
 
 function OutputDataWrap(type, data) {
   this['type'] = type;
@@ -1757,6 +1780,143 @@ exports.printFile = function (req, res) {
     }
   });
 };
+
+exports.registerPdfNativeCache = function(req, res) {
+  return co(function* () {
+    const ctx = new operationContext.Context();
+    try {
+      ctx.initFromRequest(req);
+      yield ctx.initTenantCache();
+
+      const settings = pdfNativeCache.getSettings(ctx);
+      if (!settings.enabled) {
+        res.sendStatus(404);
+        return;
+      }
+
+      ctx.setDocId(getSafeContextDocId(req.params.cacheDocId));
+      const authRes = yield docsCoServer.getRequestParams(ctx, req);
+      if (authRes.code !== constants.NO_ERROR) {
+        ctx.logger.warn('Error registerPdfNativeCache jwt: description = %s', authRes.description);
+        res.sendStatus(403);
+        return;
+      }
+
+      const params = getRegisterParams(authRes, req);
+      const baseUrl = utils.getBaseUrlByRequest(ctx, req);
+      const registerSource = pdfNativeCache.resolveRegisterSource(params, baseUrl);
+      if (registerSource.error) {
+        if (registerSource.message) {
+          res.status(registerSource.statusCode).send(registerSource.message);
+        } else {
+          res.sendStatus(registerSource.statusCode);
+        }
+        return;
+      }
+      const sourceUrl = registerSource.sourceUrl;
+
+      const filterStatus = yield* utils.checkHostFilter(ctx, registerSource.sourceHostname);
+      if (0 !== filterStatus) {
+        ctx.logger.warn('Error registerPdfNativeCache checkIpFilter error: url = %s', sourceUrl);
+        res.sendStatus(filterStatus);
+        return;
+      }
+
+      const metadata = yield pdfNativeCache.registerSourceUrl(settings.cacheDir, sourceUrl, {
+        maxAgeMs: settings.maxAgeMs
+      });
+      const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Session);
+      const cacheToken = pdfNativeCache.createCacheToken(metadata.cacheKey, metadata.expiresAt, secret);
+      const cacheUrl = `${baseUrl}/downloadfile-cache/${metadata.cacheKey}.pdf?cacheToken=${encodeURIComponent(cacheToken)}`;
+
+      res.json({
+        url: cacheUrl,
+        cacheKey: metadata.cacheKey,
+        expiresAt: new Date(metadata.expiresAt).toISOString()
+      });
+    } catch (err) {
+      ctx.logger.error('Error registerPdfNativeCache: %s', err.stack);
+      if (!res.headersSent) {
+        res.sendStatus(500);
+      }
+    }
+  });
+};
+
+exports.getPdfNativeCache = function(req, res) {
+  return co(function* () {
+    const ctx = new operationContext.Context();
+    try {
+      ctx.initFromRequest(req);
+      yield ctx.initTenantCache();
+
+      const settings = pdfNativeCache.getSettings(ctx);
+      if (!settings.enabled) {
+        res.sendStatus(404);
+        return;
+      }
+
+      const cacheKey = req.params.cacheKey;
+      ctx.setDocId(cacheKey);
+
+      const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Session);
+      const tokenState = pdfNativeCache.verifyCacheToken(cacheKey, req.query.cacheToken, secret, Date.now());
+      if (!tokenState.ok) {
+        res.sendStatus(tokenState.expired ? 410 : 403);
+        return;
+      }
+
+      let metadata = yield pdfNativeCache.readMetadata(settings.cacheDir, cacheKey);
+      if (!metadata) {
+        res.sendStatus(404);
+        return;
+      }
+
+      const now = Date.now();
+      if (pdfNativeCache.isExpiredAt(metadata.expiresAt, now)) {
+        res.sendStatus(410);
+        return;
+      }
+
+      const hasCachedPdf = yield pdfNativeCache.hasCachedPdf(settings.cacheDir, cacheKey);
+      const cacheMissState = pdfNativeCache.getCacheMissState(metadata, hasCachedPdf, now);
+      if (!cacheMissState.canServe) {
+        res.sendStatus(cacheMissState.statusCode);
+        return;
+      }
+      if (cacheMissState.shouldPopulate) {
+        const sourceUrlParsed = urlModule.parse(metadata.sourceUrl);
+        const filterStatus = yield* utils.checkHostFilter(ctx, sourceUrlParsed.hostname);
+        if (0 !== filterStatus) {
+          ctx.logger.warn('Error getPdfNativeCache checkIpFilter error: url = %s', metadata.sourceUrl);
+          res.sendStatus(filterStatus);
+          return;
+        }
+
+        let authorization;
+        if (utils.canIncludeOutboxAuthorization(ctx, metadata.sourceUrl)) {
+          const outboxSecret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
+          authorization = utils.fillJwtForRequest(ctx, {url: metadata.sourceUrl}, outboxSecret, false);
+        }
+
+        metadata = yield pdfNativeCache.populateCache(ctx, settings.cacheDir, metadata, {
+          timeout: ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout),
+          maxBytes: ctx.getCfg('FileConverter.converter.maxDownloadBytes', cfgDownloadMaxBytes),
+          authorization,
+          isInJwtToken: true
+        });
+      }
+
+      yield pdfNativeCache.serveCachedPdf(req, res, settings.cacheDir, metadata, settings.cacheControl);
+    } catch (err) {
+      ctx.logger.error('Error getPdfNativeCache: %s', err.stack);
+      if (!res.headersSent) {
+        res.sendStatus(err.statusCode || 500);
+      }
+    }
+  });
+};
+
 /**
  * Proxy download file request to the file storage
  * @param {object} req - The HTTP request object

@@ -346,6 +346,12 @@
         "newFileTemplate": "../../document-templates/new",
         "documentFormatsFile": "../../document-formats/onlyoffice-docs-formats.json",
         "downloadFileAllowExt": ["pdf", "xlsx"],
+        "nativePdfCache": {
+          "enabled": true,
+          "folderPath": "../App_Data/pdf-native-cache",
+          "maxAge": "2h",
+          "cacheControl": "private, max-age=7200"
+        },
         "tokenRequiredParams": true,
         "forceSaveUsingButtonWithoutChanges": false
       },
